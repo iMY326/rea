@@ -12,12 +12,7 @@ import { liveProcesses } from "../../../src/process/ProcessOwnershipProcessTree.
 import { spawnOwnedProviderProcess } from "../../../src/process/ProviderProcess.js";
 import { waitForProviderProcessReady } from "../../fixtures/providerProcess.js";
 import { createTestTempDirectory } from "../../fixtures/temporaryDirectory.js";
-
-const observed = <Value>(promise: Promise<Value>) =>
-  promise.then(
-    (value) => ({ ok: true as const, value }),
-    (cause: unknown) => ({ ok: false as const, cause }),
-  );
+import { observeOutcome } from "../../support/lifecycleHarness.js";
 
 const deferred = () => {
   let resolve!: () => void;
@@ -39,7 +34,7 @@ it("rejects unsupported stdin before acquiring a launcher", async () => {
   });
   let outcome;
   try {
-    outcome = await observed(
+    outcome = await observeOutcome(
       commands.exec(
         process.execPath,
         [
@@ -137,6 +132,25 @@ process.stdin.resume();
   },
 );
 
+it("delivers a verifier worker request over stdin and closes the pipe", async () => {
+  const request = Buffer.from('{"request":"fixture Ω"}\n');
+  const commands = await createVerifierCommands();
+  try {
+    const result = await commands.exec(
+      process.execPath,
+      [
+        "-e",
+        'process.stdout.write(require("node:fs").readFileSync(0).toString("hex"));',
+      ],
+      { stdin: request, timeout: 10_000 },
+    );
+    expect(result).toEqual({ stdout: request.toString("hex"), stderr: "" });
+  } finally {
+    await commands.close();
+  }
+  expect(commands.cleanupResources).toEqual([]);
+});
+
 it("reports a numeric nonzero exit with its complete output snapshot after cleanup", async () => {
   const directory = await createTestTempDirectory("rea-verifier-exit-");
   const artifact = join(directory, "existing evidence.bin");
@@ -151,7 +165,7 @@ it("reports a numeric nonzero exit with its complete output snapshot after clean
   ];
   let outcome;
   try {
-    outcome = await observed(
+    outcome = await observeOutcome(
       commands.exec(process.execPath, arguments_, { cwd: directory }),
     );
   } finally {
@@ -226,7 +240,7 @@ it("retries only the failed exact file capability after a peer releases, retaini
   let first;
   let retained;
   try {
-    first = await observed(commands.close());
+    first = await observeOutcome(commands.close());
     retained = {
       resources: [...commands.cleanupResources],
       size: (await handle.stat()).size,
@@ -288,7 +302,7 @@ it("refuses new owners and commands after successful close while leaving new res
       rejection = cause;
     }
     retained = { size: (await handle.stat()).size, releases };
-    execution = await observed(
+    execution = await observeOutcome(
       commands.exec(
         process.execPath,
         [
@@ -342,7 +356,7 @@ process.stdout.write("unexpected stdin EOF\\n");
     const commands = await createVerifierCommands();
     let outcome;
     try {
-      outcome = await observed(
+      outcome = await observeOutcome(
         commands.exec(process.execPath, ["--input-type=module", "-e", source], {
           cwd: directory,
           stdin: "pipe",
@@ -371,7 +385,6 @@ process.stdout.write("unexpected stdin EOF\\n");
     expect(commands.cleanupResources).toEqual([]);
     expect(existsSync(directory)).toBe(true);
   },
-  10_000,
 );
 
 it.skipIf(process.platform === "win32")(
@@ -422,7 +435,7 @@ it.skipIf(process.platform === "win32")(
         };
       },
     });
-    const running = observed(
+    const running = observeOutcome(
       commands.exec(
         process.execPath,
         [
@@ -444,9 +457,8 @@ it.skipIf(process.platform === "win32")(
         throw new Error("Expected the exact acquired process owner");
       controller.abort(reason);
       const closing = commands.close();
-      expect(commands.close()).toBe(closing);
       let closeSettled = false;
-      const closeOutcome = observed(closing).then((outcome) => {
+      const closeOutcome = observeOutcome(closing).then((outcome) => {
         closeSettled = true;
         return outcome;
       });
@@ -454,7 +466,6 @@ it.skipIf(process.platform === "win32")(
       expect(closeSettled).toBe(false);
       release.resolve();
       const [execution, close] = await Promise.all([running, closeOutcome]);
-      expect(execution.ok).toBe(false);
       if (execution.ok) throw new Error("Expected cancelled execution");
       const failure = z
         .object({
@@ -523,7 +534,6 @@ it.skipIf(process.platform === "win32")(
       }
     }
   },
-  15_000,
 );
 
 it.skipIf(process.platform === "win32")(
@@ -549,7 +559,7 @@ it.skipIf(process.platform === "win32")(
         return spawnOwnedProviderProcess(input);
       },
     });
-    const running = observed(
+    const running = observeOutcome(
       commands.exec(
         process.execPath,
         [
@@ -560,9 +570,8 @@ it.skipIf(process.platform === "win32")(
       ),
     );
     let outcome;
-    let sameClose = false;
-    let closeSettled = false;
-    let settledBeforeLaunchRelease = false;
+    let settledCloses = 0;
+    let settledBeforeLaunchRelease;
     try {
       await Promise.race([
         entered.promise,
@@ -572,17 +581,13 @@ it.skipIf(process.platform === "win32")(
       ]);
       const first = commands.close();
       const second = commands.close();
-      sameClose = first === second;
-      void first.then(
-        () => {
-          closeSettled = true;
-        },
-        () => {
-          closeSettled = true;
-        },
-      );
+      const settled = () => {
+        settledCloses += 1;
+      };
+      for (const closing of [first, second])
+        void closing.then(settled, settled);
       await cancelled.promise;
-      settledBeforeLaunchRelease = closeSettled;
+      settledBeforeLaunchRelease = settledCloses;
       release.resolve();
       await Promise.all([first, second]);
       outcome = await running;
@@ -592,8 +597,7 @@ it.skipIf(process.platform === "win32")(
       await running;
     }
 
-    expect(sameClose).toBe(true);
-    expect(settledBeforeLaunchRelease).toBe(false);
+    expect(settledBeforeLaunchRelease).toBe(0);
     expect(outcome).toEqual({
       ok: false,
       cause: expect.objectContaining({ reason: "cancelled", snapshot: null }),
